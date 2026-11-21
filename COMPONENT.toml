@@ -1,0 +1,10 @@
+[component]
+name = "SigmaOS-preload"
+description = "Component extracted from SigmaOS-system monolith"
+
+[contract]
+provides = []
+depends_on = []
+
+[maturity]
+level = "beta"
