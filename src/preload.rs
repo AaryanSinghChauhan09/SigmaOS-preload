@@ -3,7 +3,6 @@
 // SigmaOS-native component
 // Provides application preloading for faster launch times
 
-
 extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
