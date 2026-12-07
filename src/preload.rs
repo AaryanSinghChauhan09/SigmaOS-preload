@@ -16,8 +16,10 @@ pub struct PreloadEntry {
     pub path: String,
     pub priority: u32,
     pub loaded: AtomicBool,
-    pub last_loaded: AtomicU64, // timestamp
+    pub last_loaded: AtomicU64, // unix timestamp (seconds)
     pub load_count: AtomicU32,
+    /// Resident size accounted while loaded (bytes).
+    size_bytes: AtomicU64,
 }
 
 impl PreloadEntry {
@@ -29,6 +31,7 @@ impl PreloadEntry {
             loaded: AtomicBool::new(false),
             last_loaded: AtomicU64::new(0),
             load_count: AtomicU32::new(0),
+            size_bytes: AtomicU64::new(0),
         }
     }
 
@@ -36,8 +39,11 @@ impl PreloadEntry {
     pub fn mark_loaded(&self) {
         self.loaded.store(true, Ordering::Relaxed);
         self.load_count.fetch_add(1, Ordering::Relaxed);
-        // In real implementation, would set actual timestamp
-        self.last_loaded.store(0, Ordering::Relaxed);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.last_loaded.store(secs, Ordering::Relaxed);
     }
 
     /// Mark as unloaded
@@ -102,24 +108,29 @@ impl PreloadManager {
         }
 
         let entry = self.entries.get_mut(name).ok_or("Entry not found")?;
+        if entry.is_loaded() {
+            return Ok(());
+        }
 
-        // Check memory limit
+        // Read the file to populate the page cache (real preload).
+        let meta = std::fs::metadata(&entry.path).map_err(|_| "Entry file not found")?;
+        let size = meta.len();
+        {
+            use std::io::Read;
+            let mut f = std::fs::File::open(&entry.path).map_err(|_| "Entry file not found")?;
+            let mut buf = [0u8; 1024 * 1024];
+            while f.read(&mut buf).map_err(|_| "Entry file unreadable")? > 0 {}
+        }
+
+        // Check memory limit against the real file size.
         let current = self.current_memory.load(Ordering::Relaxed);
-        if current >= self.max_memory {
+        if current.saturating_add(size) > self.max_memory {
             return Err("Memory limit reached");
         }
 
-        // In real implementation, would:
-        // 1. Read binary file
-        // 2. Load into memory
-        // 3. Keep resident pages
-
+        entry.size_bytes.store(size, Ordering::Relaxed);
         entry.mark_loaded();
-
-        // Simulate memory usage (estimate)
-        let estimated_size = 10 * 1024 * 1024; // 10MB estimate
-        self.current_memory
-            .fetch_add(estimated_size, Ordering::Relaxed);
+        self.current_memory.fetch_add(size, Ordering::Relaxed);
 
         Ok(())
     }
@@ -127,13 +138,13 @@ impl PreloadManager {
     /// Unload entry
     pub fn unload_entry(&mut self, name: &str) -> Result<(), &'static str> {
         let entry = self.entries.get_mut(name).ok_or("Entry not found")?;
+        if !entry.is_loaded() {
+            return Err("Entry not loaded");
+        }
 
+        let freed = entry.size_bytes.swap(0, Ordering::Relaxed);
         entry.mark_unloaded();
-
-        // Simulate memory free
-        let estimated_size = 10 * 1024 * 1024; // 10MB estimate
-        self.current_memory
-            .fetch_sub(estimated_size, Ordering::Relaxed);
+        self.current_memory.fetch_sub(freed, Ordering::Relaxed);
 
         Ok(())
     }
@@ -153,11 +164,13 @@ impl PreloadManager {
             .collect();
 
         // Sort by priority (higher priority first)
-        high_priority_names.sort_by(|a, b| b.1.cmp(&a.1));
+        high_priority_names.sort_by_key(|a| core::cmp::Reverse(a.1));
 
         for (name, _) in high_priority_names {
-            self.load_entry(&name)?;
-            loaded += 1;
+            // Skip entries whose files are missing or over budget.
+            if self.load_entry(&name).is_ok() {
+                loaded += 1;
+            }
         }
 
         Ok(loaded)
@@ -169,6 +182,14 @@ impl PreloadManager {
             entry.mark_unloaded();
         }
         self.current_memory.store(0, Ordering::Relaxed);
+    }
+
+    /// Get the accounted resident size of an entry (0 when unloaded).
+    pub fn entry_size(&self, name: &str) -> u64 {
+        self.entries
+            .get(name)
+            .map(|e| e.size_bytes.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 
     /// Enable preload
@@ -255,6 +276,18 @@ pub fn add_common_preloads() {
 mod tests {
     use super::*;
 
+    /// Create a real temp file with `size` bytes; returns its path.
+    fn tmpfile(tag: &str, size: usize) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "preload-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            size
+        ));
+        std::fs::write(&path, vec![0u8; size]).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
     #[test]
     fn test_preload_entry_init() {
         let entry = PreloadEntry::new("test".to_string(), "/bin/test".to_string(), 50);
@@ -269,6 +302,7 @@ mod tests {
         entry.mark_loaded();
         assert!(entry.is_loaded());
         assert_eq!(entry.get_load_count(), 1);
+        assert!(entry.last_loaded.load(Ordering::Relaxed) > 0);
     }
 
     #[test]
@@ -281,40 +315,56 @@ mod tests {
 
     #[test]
     fn test_load_entry() {
+        let path = tmpfile("load", 4096);
         let mut manager = PreloadManager::new();
-        let entry = PreloadEntry::new("test".to_string(), "/bin/test".to_string(), 50);
+        let entry = PreloadEntry::new("test".to_string(), path.clone(), 50);
         manager.add_entry(entry);
         manager.load_entry("test").unwrap();
         assert!(manager.get_entry("test").unwrap().is_loaded());
+        assert_eq!(manager.entry_size("test"), 4096);
+        assert_eq!(manager.get_current_memory(), 4096);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_load_entry_missing_file() {
+        let mut manager = PreloadManager::new();
+        let entry = PreloadEntry::new(
+            "ghost".to_string(),
+            "/nonexistent/preload-target".to_string(),
+            50,
+        );
+        manager.add_entry(entry);
+        assert!(manager.load_entry("ghost").is_err());
+        assert!(!manager.get_entry("ghost").unwrap().is_loaded());
     }
 
     #[test]
     fn test_unload_entry() {
+        let path = tmpfile("unload", 2048);
         let mut manager = PreloadManager::new();
-        let entry = PreloadEntry::new("test".to_string(), "/bin/test".to_string(), 50);
+        let entry = PreloadEntry::new("test".to_string(), path.clone(), 50);
         manager.add_entry(entry);
         manager.load_entry("test").unwrap();
         manager.unload_entry("test").unwrap();
         assert!(!manager.get_entry("test").unwrap().is_loaded());
+        assert_eq!(manager.get_current_memory(), 0);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn test_load_high_priority() {
+        let high_path = tmpfile("high", 1024);
+        let low_path = tmpfile("low", 1024);
         let mut manager = PreloadManager::new();
-        manager.add_entry(PreloadEntry::new(
-            "low".to_string(),
-            "/bin/low".to_string(),
-            50,
-        ));
-        manager.add_entry(PreloadEntry::new(
-            "high".to_string(),
-            "/bin/high".to_string(),
-            90,
-        ));
+        manager.add_entry(PreloadEntry::new("low".to_string(), low_path.clone(), 50));
+        manager.add_entry(PreloadEntry::new("high".to_string(), high_path.clone(), 90));
         let loaded = manager.load_high_priority().unwrap();
         assert_eq!(loaded, 1);
         assert!(manager.get_entry("high").unwrap().is_loaded());
         assert!(!manager.get_entry("low").unwrap().is_loaded());
+        let _ = std::fs::remove_file(&high_path);
+        let _ = std::fs::remove_file(&low_path);
     }
 
     #[test]
@@ -328,12 +378,15 @@ mod tests {
 
     #[test]
     fn test_memory_limit() {
+        let path = tmpfile("limit", 8192);
         let mut manager = PreloadManager::new();
-        manager.set_max_memory(15 * 1024 * 1024); // 15MB
-        let entry = PreloadEntry::new("test".to_string(), "/bin/test".to_string(), 50);
+        manager.set_max_memory(8192);
+        let entry = PreloadEntry::new("test".to_string(), path.clone(), 50);
         manager.add_entry(entry);
         manager.load_entry("test").unwrap();
-        manager.load_entry("test").unwrap(); // Should fail on second load
-        assert!(manager.load_entry("test").is_err());
+        // Second load is a no-op; force a second entry over the limit.
+        manager.add_entry(PreloadEntry::new("other".to_string(), path.clone(), 50));
+        assert!(manager.load_entry("other").is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }
