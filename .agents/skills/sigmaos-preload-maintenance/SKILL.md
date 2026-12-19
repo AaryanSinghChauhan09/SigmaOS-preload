@@ -1,6 +1,6 @@
 ---
 name: sigmaos-preload-maintenance
-description: Maintain SigmaOS-preload (system): Component extracted from SigmaOS-system monolith
+description: "Maintain SigmaOS-preload (system): Component extracted from SigmaOS-system monolith"
 ---
 
 # SigmaOS-preload Maintenance & Parity Skill
