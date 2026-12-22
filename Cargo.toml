@@ -2,5 +2,5 @@
 name = "sigmaos-preload"
 version = "0.1.0"
 edition = "2021"
-description = "Application preloading manager extracted from SigmaOS-system"
+description = "Component extracted from SigmaOS-system monolith"
 license = "GPL-3.0-or-later"
