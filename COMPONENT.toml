@@ -7,4 +7,4 @@ provides = []
 depends_on = []
 
 [maturity]
-level = "beta"
+status = "Beta"
